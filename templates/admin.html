@@ -149,7 +149,11 @@
               <td><span class="code-pill">{{.Code}}</span></td>
               <td>
                 {{if .Used}}
-                  <span class="badge badge-neutral">Registrado</span>
+                  {{if .AllowReclaim}}
+                    <span class="badge badge-warning" title="Este enlace puede usarse 1 vez más para registrar un nuevo dispositivo">🔓 Desbloqueado</span>
+                  {{else}}
+                    <span class="badge badge-neutral">Registrado</span>
+                  {{end}}
                 {{else}}
                   <span class="badge badge-success">Disponible</span>
                 {{end}}
@@ -165,9 +169,28 @@
                 <span class="{{if not .Used}}unused-link-item{{end}}" data-link="{{.InviteURL}}">{{.InviteURL}}</span>
               </td>
               <td>
-                <button class="btn btn-outline btn-sm" onclick="copyToClipboard('{{.InviteURL}}', this)">
-                  📋 Copiar
-                </button>
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                  <button class="btn btn-outline btn-sm" onclick="copyToClipboard('{{.InviteURL}}', this)">
+                    📋 Copiar
+                  </button>
+                  {{if .Used}}
+                    {{if .AllowReclaim}}
+                      <form method="POST" action="/admin/lock-code" style="margin: 0;">
+                        <input type="hidden" name="code" value="{{.Code}}">
+                        <button type="submit" class="btn btn-outline btn-sm" title="Cancelar habilitación y volver a bloquear">
+                          🔒 Bloquear
+                        </button>
+                      </form>
+                    {{else}}
+                      <form method="POST" action="/admin/unlock-code" style="margin: 0;">
+                        <input type="hidden" name="code" value="{{.Code}}">
+                        <button type="submit" class="btn btn-outline btn-sm" style="border-color: #f59e0b; color: #b45309;" title="Permite abrir este enlace en otro dispositivo para restaurar la sesión">
+                          🔓 Habilitar nuevo dispositivo
+                        </button>
+                      </form>
+                    {{end}}
+                  {{end}}
+                </div>
               </td>
             </tr>
           {{else}}

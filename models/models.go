@@ -18,6 +18,7 @@ type InviteCode struct {
 	CreatedAt     time.Time `json:"created_at"`
 	Used          bool      `json:"used"`
 	ParticipantID string    `json:"participant_id,omitempty"`
+	AllowReclaim  bool      `json:"allow_reclaim,omitempty"` // Habilita usar el enlace 1 vez más para re-activar sesión en otro navegador
 }
 
 // Participant represents a registered person in the Secret Santa

@@ -387,3 +387,219 @@ func TestEndToEndFamilyMembersFlow(t *testing.T) {
 		t.Fatal("se esperaba encontrar botones de pestañas familiares en el HTML")
 	}
 }
+
+func TestUsedCodeCannotBeAccessedByAnotherBrowser(t *testing.T) {
+	_, store, mux, tmpDir := setupTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	// 1. Generar 2 códigos
+	codes, err := store.GenerateInviteCodes(2)
+	if err != nil {
+		t.Fatalf("error al generar códigos: %v", err)
+	}
+	code1 := codes[0].Code
+	code2 := codes[1].Code
+
+	// 2. Participante A se registra con code1
+	form := url.Values{}
+	form.Set("name", "Alicia")
+	form.Set("wishlist", "Libros")
+
+	req := httptest.NewRequest("POST", "/join/"+code1, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("registro de Alicia falló con status %d", rec.Code)
+	}
+
+	// Obtener la cookie de Alicia
+	var aliciaCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "intercambio_session" {
+			aliciaCookie = c
+			break
+		}
+	}
+	if aliciaCookie == nil {
+		t.Fatal("se esperaba cookie de sesión para Alicia")
+	}
+
+	// 3. Alicia (con su cookie) entra a /join/code1 -> se le redirige directamente a /reveal
+	req = httptest.NewRequest("GET", "/join/"+code1, nil)
+	req.AddCookie(aliciaCookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/reveal" {
+		t.Fatalf("se esperaba redirección a /reveal para Alicia, obtenido %d -> %s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 4. Un tercero (sin cookie, otro navegador) intenta acceder a /join/code1
+	req = httptest.NewRequest("GET", "/join/"+code1, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	// Debe mostrar la página con error de código ya utilizado y NO emitir ninguna cookie de sesión
+	if rec.Code != http.StatusOK {
+		t.Fatalf("se esperaba 200 OK mostrando aviso de código usado, obtenido %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "ya fue utilizado") {
+		t.Fatalf("se esperaba mensaje de advertencia sobre código ya utilizado, obtenido: %s", body)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "intercambio_session" && c.Value != "" && c.MaxAge > 0 {
+			t.Fatal("¡FALLO DE SEGURIDAD! Se emitió una cookie de sesión a un usuario no autorizado en /join/{code}")
+		}
+	}
+
+	// 5. Un tercero intenta acceder a /reveal/code1 directamente
+	req = httptest.NewRequest("GET", "/reveal/"+code1, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "error") {
+		t.Fatalf("se esperaba rechazo y redirección con error en /reveal/{code}, obtenido %d -> %s", rec.Code, rec.Header().Get("Location"))
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "intercambio_session" && c.Value != "" && c.MaxAge > 0 {
+			t.Fatal("¡FALLO DE SEGURIDAD! Se emitió cookie de sesión en /reveal/{code} a alguien sin sesión válida")
+		}
+	}
+
+	// 6. Participante B se registra con code2
+	form.Set("name", "Roberto")
+	req = httptest.NewRequest("POST", "/join/"+code2, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	var robertoCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "intercambio_session" {
+			robertoCookie = c
+			break
+		}
+	}
+	if robertoCookie == nil {
+		t.Fatal("se esperaba cookie de sesión para Roberto")
+	}
+
+	// 7. Roberto intenta abrir el enlace /join/code1 o /reveal/code1 de Alicia
+	req = httptest.NewRequest("GET", "/join/"+code1, nil)
+	req.AddCookie(robertoCookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ya fue utilizado") {
+		t.Fatalf("se esperaba mensaje de código ya utilizado cuando Roberto abre enlace de Alicia")
+	}
+
+	req = httptest.NewRequest("GET", "/reveal/"+code1, nil)
+	req.AddCookie(robertoCookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "error") {
+		t.Fatalf("se esperaba redirección con error cuando Roberto intenta ver /reveal de Alicia")
+	}
+}
+
+func TestAdminCanUnlockCodeForNewDevice(t *testing.T) {
+	_, store, mux, tmpDir := setupTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	// 1. Generar código y registrar a Abuelita
+	codes, err := store.GenerateInviteCodes(1)
+	if err != nil {
+		t.Fatalf("error al generar códigos: %v", err)
+	}
+	code := codes[0].Code
+
+	form := url.Values{}
+	form.Set("name", "Abuelita Elena")
+	form.Set("wishlist", "Bufanda de lana")
+
+	req := httptest.NewRequest("POST", "/join/"+code, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("registro de Abuelita falló: %d", rec.Code)
+	}
+
+	// 2. Abuelita intenta abrir el enlace en una nueva tablet (sin cookies) -> Bloqueado
+	tabletReq := httptest.NewRequest("GET", "/join/"+code, nil)
+	tabletRec := httptest.NewRecorder()
+	mux.ServeHTTP(tabletRec, tabletReq)
+
+	if !strings.Contains(tabletRec.Body.String(), "ya fue utilizado") {
+		t.Fatal("se esperaba aviso de que el código ya fue utilizado en la nueva tablet")
+	}
+
+	// 3. El organizador desbloquea el código desde el panel admin
+	unlockForm := url.Values{}
+	unlockForm.Set("code", code)
+	adminReq := httptest.NewRequest("POST", "/admin/unlock-code?key=clave-secreta-organizador", strings.NewReader(unlockForm.Encode()))
+	adminReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	adminRec := httptest.NewRecorder()
+	mux.ServeHTTP(adminRec, adminReq)
+
+	if adminRec.Code != http.StatusSeeOther || !strings.Contains(adminRec.Header().Get("Location"), "success") {
+		t.Fatalf("desbloqueo por parte del admin falló, status: %d", adminRec.Code)
+	}
+
+	// Verificar estado en store
+	inv, _ := store.GetInviteCode(code)
+	if !inv.AllowReclaim {
+		t.Fatal("el código debió marcarse con AllowReclaim = true")
+	}
+
+	// 4. Abuelita abre el enlace nuevamente en su tablet -> Éxito, obtiene la sesión y se redirige a /reveal
+	tabletReq = httptest.NewRequest("GET", "/join/"+code, nil)
+	tabletRec = httptest.NewRecorder()
+	mux.ServeHTTP(tabletRec, tabletReq)
+
+	if tabletRec.Code != http.StatusSeeOther || !strings.Contains(tabletRec.Header().Get("Location"), "/reveal") {
+		t.Fatalf("se esperaba redirección a /reveal en la tablet, obtenido %d -> %s", tabletRec.Code, tabletRec.Header().Get("Location"))
+	}
+
+	var tabletCookie *http.Cookie
+	for _, c := range tabletRec.Result().Cookies() {
+		if c.Name == "intercambio_session" && c.Value != "" {
+			tabletCookie = c
+			break
+		}
+	}
+	if tabletCookie == nil {
+		t.Fatal("se esperaba que la tablet recibiera la cookie de sesión")
+	}
+
+	// 5. El código debió volver a bloquearse automáticamente tras el reclamo
+	invAfter, _ := store.GetInviteCode(code)
+	if invAfter.AllowReclaim {
+		t.Fatal("el código debió re-bloquearse (AllowReclaim = false) automáticamente")
+	}
+
+	// 6. Un tercer dispositivo intenta abrir el enlace -> Bloqueado nuevamente
+	thirdReq := httptest.NewRequest("GET", "/join/"+code, nil)
+	thirdRec := httptest.NewRecorder()
+	mux.ServeHTTP(thirdRec, thirdReq)
+
+	if !strings.Contains(thirdRec.Body.String(), "ya fue utilizado") {
+		t.Fatal("se esperaba que un tercer dispositivo no pudiera volver a usar el código")
+	}
+
+	// 7. La tablet puede consultar /reveal con su nueva cookie
+	revealReq := httptest.NewRequest("GET", "/reveal", nil)
+	revealReq.AddCookie(tabletCookie)
+	revealRec := httptest.NewRecorder()
+	mux.ServeHTTP(revealRec, revealReq)
+
+	if revealRec.Code != http.StatusOK || !strings.Contains(revealRec.Body.String(), "Abuelita Elena") {
+		t.Fatalf("la tablet debió poder ver el panel de Abuelita Elena, obtenido status: %d", revealRec.Code)
+	}
+}
+
+

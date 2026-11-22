@@ -81,6 +81,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/reset-draw", s.requireAdmin(s.handleAdminResetDraw))
 	mux.HandleFunc("POST /admin/delete-participant", s.requireAdmin(s.handleAdminDeleteParticipant))
 	mux.HandleFunc("POST /admin/update-event", s.requireAdmin(s.handleAdminUpdateEvent))
+	mux.HandleFunc("POST /admin/unlock-code", s.requireAdmin(s.handleAdminUnlockCode))
+	mux.HandleFunc("POST /admin/lock-code", s.requireAdmin(s.handleAdminLockCode))
 }
 
 // render renders a full page using layout.html and the specific sub-template
@@ -162,12 +164,39 @@ func (s *Server) handleJoinPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Si el código ya fue utilizado, restaura la sesión y muestra el intercambio
+	// Si el código ya fue utilizado:
+	// Solo el navegador que ya tenga la sesión activa de este participante puede acceder.
+	// Si alguien más obtiene el enlace, no podrá utilizarlo ni suplantar al participante,
+	// salvo que el organizador haya habilitado el código para un nuevo dispositivo (AllowReclaim).
 	if inv.Used {
-		if p, ok := s.store.GetParticipantByCode(code); ok {
-			s.setParticipantSession(w, p)
+		sessionParticipant, hasSession := s.getParticipantFromSession(r)
+		p, hasP := s.store.GetParticipantByCode(code)
+		if hasSession && hasP && (sessionParticipant.ID == p.ID || sessionParticipant.FamilyID == p.FamilyID) {
+			http.Redirect(w, r, "/reveal", http.StatusSeeOther)
+			return
 		}
-		http.Redirect(w, r, "/reveal/"+url.PathEscape(code), http.StatusSeeOther)
+
+		// Si el organizador habilitó el código para ser usado en un nuevo dispositivo:
+		if inv.AllowReclaim {
+			claimed, err := s.store.ClaimReclaim(code)
+			if err == nil && claimed != nil {
+				s.setParticipantSession(w, *claimed)
+				http.Redirect(w, r, "/reveal?success=¡Bienvenido+de+nuevo!+Tu+acceso+ha+sido+activado+en+este+dispositivo.", http.StatusSeeOther)
+				return
+			}
+		}
+
+		errMsg := r.URL.Query().Get("error")
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("El código de invitación '%s' ya fue utilizado. Si cambiaste de dispositivo, cerraste sesión por error o perdiste tu acceso, contacta al organizador para que habilite tu enlace.", code)
+		}
+
+		s.render(w, "index.html", map[string]any{
+			"Title":            "Código Ya Utilizado",
+			"EventTitle":       event.Title,
+			"EventDescription": event.Description,
+			"Error":            errMsg,
+		})
 		return
 	}
 
@@ -335,6 +364,24 @@ func (s *Server) handleRevealCode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Redirect(w, r, "/?error=No+se+encontró+ningún+registro+para+este+código+de+invitación.", http.StatusSeeOther)
+		return
+	}
+
+	// Solo permitir ver el intercambio si el navegador actual ya tiene la sesión del participante
+	sessionParticipant, hasSession := s.getParticipantFromSession(r)
+	if !hasSession || (sessionParticipant.ID != participant.ID && sessionParticipant.FamilyID != participant.FamilyID) {
+		// Verificar si el organizador habilitó el código para un nuevo dispositivo:
+		inv, invExists := s.store.GetInviteCode(code)
+		if invExists && inv.AllowReclaim {
+			claimed, err := s.store.ClaimReclaim(code)
+			if err == nil && claimed != nil {
+				s.setParticipantSession(w, *claimed)
+				http.Redirect(w, r, "/reveal?success=¡Bienvenido+de+nuevo!+Tu+acceso+ha+sido+activado+en+este+dispositivo.", http.StatusSeeOther)
+				return
+			}
+		}
+
+		http.Redirect(w, r, "/?error=Este+código+ya+fue+utilizado+y+solo+puede+verse+desde+el+navegador+donde+se+registró.+Si+necesitas+abrirlo+aquí,+pide+al+organizador+que+lo+desbloquee.", http.StatusSeeOther)
 		return
 	}
 
@@ -652,4 +699,24 @@ func (s *Server) handleAdminUpdateEvent(w http.ResponseWriter, r *http.Request) 
 	}
 
 	http.Redirect(w, r, "/admin?success=¡Configuración+del+intercambio+actualizada+con+éxito!", http.StatusSeeOther)
+}
+
+// handleAdminUnlockCode allows a registered code to be used one more time on a new browser/device
+func (s *Server) handleAdminUnlockCode(w http.ResponseWriter, r *http.Request) {
+	code := r.FormValue("code")
+	if err := s.store.UnlockInviteCode(code); err != nil {
+		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin?success=Enlace+desbloqueado+para+el+código+%s.+Ahora+puede+abrirse+en+un+nuevo+dispositivo.", url.QueryEscape(code)), http.StatusSeeOther)
+}
+
+// handleAdminLockCode re-locks a code that was previously unlocked
+func (s *Server) handleAdminLockCode(w http.ResponseWriter, r *http.Request) {
+	code := r.FormValue("code")
+	if err := s.store.LockInviteCode(code); err != nil {
+		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/admin?success=Enlace+bloqueado+para+el+código+%s.", url.QueryEscape(code)), http.StatusSeeOther)
 }

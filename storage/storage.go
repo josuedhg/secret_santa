@@ -541,3 +541,100 @@ func (s *Store) ResetDraw() error {
 
 	return s.saveLocked()
 }
+
+// UnlockInviteCode enables an already used invite code to be claimed once more on a new device
+func (s *Store) UnlockInviteCode(code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanCode := strings.ToUpper(strings.TrimSpace(code))
+	inv, exists := s.state.InviteCodes[cleanCode]
+	if !exists {
+		return ErrCodeNotFound
+	}
+	if !inv.Used {
+		return errors.New("el código aún no ha sido utilizado")
+	}
+
+	inv.AllowReclaim = true
+	s.state.InviteCodes[cleanCode] = inv
+	return s.saveLocked()
+}
+
+// LockInviteCode cancels an unlock request for an invite code
+func (s *Store) LockInviteCode(code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanCode := strings.ToUpper(strings.TrimSpace(code))
+	inv, exists := s.state.InviteCodes[cleanCode]
+	if !exists {
+		return ErrCodeNotFound
+	}
+
+	inv.AllowReclaim = false
+	s.state.InviteCodes[cleanCode] = inv
+	return s.saveLocked()
+}
+
+// ClaimReclaim consumes an unlocked code, generates a fresh session token, and re-locks the code
+func (s *Store) ClaimReclaim(code string) (*models.Participant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cleanCode := strings.ToUpper(strings.TrimSpace(code))
+	inv, exists := s.state.InviteCodes[cleanCode]
+	if !exists {
+		return nil, ErrCodeNotFound
+	}
+	if !inv.Used || !inv.AllowReclaim {
+		return nil, errors.New("este código no está habilitado para un nuevo dispositivo")
+	}
+
+	var head models.Participant
+	found := false
+	if inv.ParticipantID != "" {
+		if p, ok := s.state.Participants[inv.ParticipantID]; ok {
+			head = p
+			found = true
+		}
+	}
+	if !found {
+		for _, p := range s.state.Participants {
+			if p.InviteCode == cleanCode {
+				head = p
+				found = true
+				if p.IsHead {
+					break
+				}
+			}
+		}
+	}
+	if !found {
+		return nil, ErrParticipantNotFound
+	}
+
+	// Generar nuevo token de sesión único para el nuevo navegador
+	newToken := GenerateID() + GenerateID()
+	head.SessionToken = newToken
+	s.state.Participants[head.ID] = head
+
+	// Actualizar a los miembros familiares del mismo grupo para mantener consistencia
+	for id, m := range s.state.Participants {
+		if m.FamilyID == head.FamilyID && m.ID != head.ID {
+			m.SessionToken = newToken
+			s.state.Participants[id] = m
+		}
+	}
+
+	// Consumir el desbloqueo (vuelve a quedar bloqueado para otros)
+	inv.AllowReclaim = false
+	s.state.InviteCodes[cleanCode] = inv
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+
+	return &head, nil
+}
+
