@@ -130,3 +130,52 @@ function triggerHolidayConfetti() {
   }
   requestAnimationFrame(render);
 }
+
+// Alternar la visibilidad de todas las asignaciones del sorteo en el panel de admin
+function toggleSecretPairs() {
+  const btn = document.getElementById("togglePairsBtn");
+  if (!btn) return;
+
+  const areAllRevealed = btn.getAttribute("data-revealed") === "true";
+  const hiddenBadges = document.querySelectorAll(".secret-pair-hidden");
+  const revealedValues = document.querySelectorAll(".secret-pair-revealed");
+
+  if (areAllRevealed) {
+    hiddenBadges.forEach(el => el.style.display = "inline-block");
+    revealedValues.forEach(el => el.style.display = "none");
+    btn.setAttribute("data-revealed", "false");
+    btn.innerHTML = "👁️ Mostrar Asignaciones";
+  } else {
+    hiddenBadges.forEach(el => el.style.display = "none");
+    revealedValues.forEach(el => el.style.display = "inline-block");
+    btn.setAttribute("data-revealed", "true");
+    btn.innerHTML = "🙈 Ocultar Asignaciones";
+  }
+}
+
+// Revelar una asignación individual al hacer clic
+function revealSinglePair(el) {
+  const parent = el.closest(".secret-pair-container");
+  if (parent) {
+    const hiddenEl = parent.querySelector(".secret-pair-hidden");
+    const revealedEl = parent.querySelector(".secret-pair-revealed");
+    if (hiddenEl && revealedEl) {
+      hiddenEl.style.display = "none";
+      revealedEl.style.display = "inline-block";
+    }
+  }
+}
+
+// Ocultar una asignación individual al hacer clic
+function hideSinglePair(el) {
+  const parent = el.closest(".secret-pair-container");
+  if (parent) {
+    const hiddenEl = parent.querySelector(".secret-pair-hidden");
+    const revealedEl = parent.querySelector(".secret-pair-revealed");
+    if (hiddenEl && revealedEl) {
+      hiddenEl.style.display = "inline-block";
+      revealedEl.style.display = "none";
+    }
+  }
+}
+

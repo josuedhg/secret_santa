@@ -396,3 +396,29 @@ footer {
   font-weight: 600;
   color: #0f172a;
 }
+
+.secret-pair-container {
+  display: inline-flex;
+  align-items: center;
+}
+
+.secret-pair-hidden {
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+  display: inline-block;
+}
+
+.secret-pair-hidden:hover {
+  transform: scale(1.05);
+  opacity: 0.85;
+}
+
+.secret-pair-revealed {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.secret-pair-revealed:hover {
+  opacity: 0.8;
+}

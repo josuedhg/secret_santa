@@ -186,6 +186,11 @@
   <div class="card">
     <div class="card-title">
       <span>👥 Participantes Registrados ({{.Stats.ParticipantCount}})</span>
+      {{if eq .Event.Status "drawn"}}
+        <button id="togglePairsBtn" type="button" class="btn btn-outline btn-sm" onclick="toggleSecretPairs()" data-revealed="false">
+          👁️ Mostrar Asignaciones
+        </button>
+      {{end}}
     </div>
 
     <div class="table-responsive">
@@ -220,7 +225,16 @@
               </td>
               {{if eq $.Event.Status "drawn"}}
                 <td>
-                  <strong style="color: #15803d; font-size: 1rem;">🎁 {{.ReceiverName}}</strong>
+                  <span class="secret-pair-container">
+                    <span class="secret-pair-hidden" onclick="revealSinglePair(this)" title="Clic para ver">
+                      <span class="badge badge-neutral" style="font-size: 0.82rem; padding: 4px 8px; cursor: pointer;">
+                        🔒 Oculto (ver)
+                      </span>
+                    </span>
+                    <strong class="secret-pair-revealed" onclick="hideSinglePair(this)" title="Clic para ocultar" style="color: #15803d; font-size: 1rem; display: none; cursor: pointer;">
+                      🎁 {{.ReceiverName}}
+                    </strong>
+                  </span>
                 </td>
               {{else}}
                 <td>
