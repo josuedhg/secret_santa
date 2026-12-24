@@ -76,6 +76,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// Panel de Control del Organizador
 	mux.HandleFunc("GET /admin", s.handleAdminDashboard)
 	mux.HandleFunc("GET /admin/logout", s.handleAdminLogout)
+	mux.HandleFunc("POST /admin/raffles", s.requireAdmin(s.handleAdminCreateRaffle))
+	mux.HandleFunc("POST /admin/delete-raffle", s.requireAdmin(s.handleAdminDeleteRaffle))
 	mux.HandleFunc("POST /admin/generate-codes", s.requireAdmin(s.handleAdminGenerateCodes))
 	mux.HandleFunc("POST /admin/roll", s.requireAdmin(s.handleAdminRoll))
 	mux.HandleFunc("POST /admin/reset-draw", s.requireAdmin(s.handleAdminResetDraw))
@@ -121,6 +123,14 @@ func (s *Server) setParticipantSession(w http.ResponseWriter, p models.Participa
 	})
 }
 
+func (s *Server) homeBanner() (string, string) {
+	raffles := s.store.ListRaffles()
+	if len(raffles) == 1 {
+		return raffles[0].Title, raffles[0].Description
+	}
+	return "Intercambio de Regalos 🎁", "Ingresa tu código de invitación para unirte o consultar tu intercambio."
+}
+
 // handleHome renders welcome/code input page, or redirects to /reveal if already logged in!
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.getParticipantFromSession(r); ok {
@@ -128,11 +138,11 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	event := s.store.GetEvent()
+	title, desc := s.homeBanner()
 	s.render(w, "index.html", map[string]any{
 		"Title":            "Bienvenido",
-		"EventTitle":       event.Title,
-		"EventDescription": event.Description,
+		"EventTitle":       title,
+		"EventDescription": desc,
 		"Error":            r.URL.Query().Get("error"),
 		"Success":          r.URL.Query().Get("success"),
 	})
@@ -151,15 +161,26 @@ func (s *Server) handleCodeRedirect(w http.ResponseWriter, r *http.Request) {
 // handleJoinPage shows the registration form or starts session if already registered
 func (s *Server) handleJoinPage(w http.ResponseWriter, r *http.Request) {
 	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
-	event := s.store.GetEvent()
+	homeTitle, homeDesc := s.homeBanner()
 
 	inv, exists := s.store.GetInviteCode(code)
 	if !exists {
 		s.render(w, "index.html", map[string]any{
 			"Title":            "Código Inválido",
-			"EventTitle":       event.Title,
-			"EventDescription": event.Description,
+			"EventTitle":       homeTitle,
+			"EventDescription": homeDesc,
 			"Error":            fmt.Sprintf("El código de invitación '%s' no es válido. Por favor revisa tu enlace.", code),
+		})
+		return
+	}
+
+	event, hasRaffle := s.store.GetRaffle(inv.RaffleID)
+	if !hasRaffle {
+		s.render(w, "index.html", map[string]any{
+			"Title":            "Sorteo No Encontrado",
+			"EventTitle":       homeTitle,
+			"EventDescription": homeDesc,
+			"Error":            "El sorteo asociado a este código de invitación ya no existe.",
 		})
 		return
 	}
@@ -171,7 +192,7 @@ func (s *Server) handleJoinPage(w http.ResponseWriter, r *http.Request) {
 	if inv.Used {
 		sessionParticipant, hasSession := s.getParticipantFromSession(r)
 		p, hasP := s.store.GetParticipantByCode(code)
-		if hasSession && hasP && (sessionParticipant.ID == p.ID || sessionParticipant.FamilyID == p.FamilyID) {
+		if hasSession && hasP && sessionParticipant.RaffleID == p.RaffleID && (sessionParticipant.ID == p.ID || sessionParticipant.FamilyID == p.FamilyID) {
 			http.Redirect(w, r, "/reveal", http.StatusSeeOther)
 			return
 		}
@@ -212,12 +233,12 @@ func (s *Server) handleJoinPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var currentP *models.Participant
-	if p, ok := s.getParticipantFromSession(r); ok {
+	if p, ok := s.getParticipantFromSession(r); ok && p.RaffleID == event.ID {
 		currentP = &p
 	}
 
 	s.render(w, "join.html", map[string]any{
-		"Title":              "Registro",
+		"Title":              "Registro - " + event.Title,
 		"EventTitle":         event.Title,
 		"EventDescription":   event.Description,
 		"Code":               code,
@@ -369,7 +390,7 @@ func (s *Server) handleRevealCode(w http.ResponseWriter, r *http.Request) {
 
 	// Solo permitir ver el intercambio si el navegador actual ya tiene la sesión del participante
 	sessionParticipant, hasSession := s.getParticipantFromSession(r)
-	if !hasSession || (sessionParticipant.ID != participant.ID && sessionParticipant.FamilyID != participant.FamilyID) {
+	if !hasSession || sessionParticipant.RaffleID != participant.RaffleID || (sessionParticipant.ID != participant.ID && sessionParticipant.FamilyID != participant.FamilyID) {
 		// Verificar si el organizador habilitó el código para un nuevo dispositivo:
 		inv, invExists := s.store.GetInviteCode(code)
 		if invExists && inv.AllowReclaim {
@@ -392,13 +413,22 @@ func (s *Server) handleRevealCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderParticipantReveal(w http.ResponseWriter, r *http.Request, participant models.Participant) {
-	event := s.store.GetEvent()
+	event, ok := s.store.GetRaffle(participant.RaffleID)
+	if !ok {
+		event = s.store.GetDefaultRaffle()
+	}
 
 	familyID := participant.FamilyID
 	if familyID == "" {
 		familyID = participant.ID
 	}
-	familyMembers := s.store.GetFamilyMembers(familyID)
+	allFamilyMembers := s.store.GetFamilyMembers(familyID)
+	var familyMembers []models.Participant
+	for _, m := range allFamilyMembers {
+		if m.RaffleID == participant.RaffleID {
+			familyMembers = append(familyMembers, m)
+		}
+	}
 	if len(familyMembers) == 0 {
 		familyMembers = []models.Participant{participant}
 	}
@@ -407,7 +437,7 @@ func (s *Server) renderParticipantReveal(w http.ResponseWriter, r *http.Request,
 	for _, m := range familyMembers {
 		var receiver models.Participant
 		if event.Status == models.StatusDrawn && m.ReceiverID != "" {
-			if rec, found := s.store.GetParticipant(m.ReceiverID); found {
+			if rec, found := s.store.GetParticipant(m.ReceiverID); found && rec.RaffleID == participant.RaffleID {
 				receiver = rec
 			}
 		}
@@ -419,7 +449,7 @@ func (s *Server) renderParticipantReveal(w http.ResponseWriter, r *http.Request,
 
 	var headReceiver models.Participant
 	if event.Status == models.StatusDrawn && participant.ReceiverID != "" {
-		if rec, found := s.store.GetParticipant(participant.ReceiverID); found {
+		if rec, found := s.store.GetParticipant(participant.ReceiverID); found && rec.RaffleID == participant.RaffleID {
 			headReceiver = rec
 		}
 	}
@@ -454,20 +484,20 @@ func (s *Server) handleParticipantLogout(w http.ResponseWriter, r *http.Request)
 
 // Admin Authentication Helpers
 func (s *Server) isAdminAuthenticated(r *http.Request) bool {
-	event := s.store.GetEvent()
-	if event.AdminKey == "" {
+	adminKey := s.store.GetAdminKey()
+	if adminKey == "" {
 		return false
 	}
 
 	if key := r.URL.Query().Get("key"); key != "" {
-		if subtle.ConstantTimeCompare([]byte(key), []byte(event.AdminKey)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(adminKey)) == 1 {
 			return true
 		}
 	}
 
 	cookie, err := r.Cookie(cookieAdminSession)
 	if err == nil && cookie.Value != "" {
-		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(event.AdminKey)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(adminKey)) == 1 {
 			return true
 		}
 	}
@@ -485,15 +515,37 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) adminRedirect(w http.ResponseWriter, r *http.Request, raffleID, param, msg string) {
+	q := url.Values{}
+	if raffleID != "" {
+		q.Set("raffle", raffleID)
+	}
+	if param != "" && msg != "" {
+		q.Set(param, msg)
+	}
+	http.Redirect(w, r, "/admin?"+q.Encode(), http.StatusSeeOther)
+}
+
+func (s *Server) resolveAdminRaffleID(r *http.Request) string {
+	raffleID := strings.TrimSpace(r.FormValue("raffle_id"))
+	if raffleID == "" {
+		raffleID = strings.TrimSpace(r.URL.Query().Get("raffle"))
+	}
+	if raffleID == "" {
+		raffleID = s.store.GetDefaultRaffle().ID
+	}
+	return raffleID
+}
+
 // handleAdminDashboard renders organizer control panel
 func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
-	event := s.store.GetEvent()
+	adminKey := s.store.GetAdminKey()
 	isAuth := s.isAdminAuthenticated(r)
 
 	if key := r.URL.Query().Get("key"); key != "" && isAuth {
 		http.SetCookie(w, &http.Cookie{
 			Name:     cookieAdminSession,
-			Value:    event.AdminKey,
+			Value:    adminKey,
 			Path:     "/",
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
@@ -502,17 +554,62 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isAuth {
+		title, desc := s.homeBanner()
 		s.render(w, "admin.html", map[string]any{
 			"Title":            "Acceso del Organizador",
-			"EventTitle":       event.Title,
-			"EventDescription": event.Description,
+			"EventTitle":       title,
+			"EventDescription": desc,
 			"IsAuthenticated":  false,
 			"Error":            r.URL.Query().Get("error"),
 		})
 		return
 	}
 
-	participants := s.store.ListParticipants()
+	raffles := s.store.ListRaffles()
+	selectedID := strings.TrimSpace(r.URL.Query().Get("raffle"))
+	var event models.Event
+	foundSelected := false
+	for _, rf := range raffles {
+		if rf.ID == selectedID {
+			event = rf
+			foundSelected = true
+			break
+		}
+	}
+	if !foundSelected {
+		if len(raffles) > 0 {
+			event = raffles[0]
+		} else {
+			event = s.store.GetDefaultRaffle()
+		}
+	}
+
+	type raffleSummary struct {
+		models.Event
+		ParticipantCount int
+		UnusedCodes      int
+		IsActive         bool
+	}
+
+	raffleSummaries := make([]raffleSummary, len(raffles))
+	for i, rf := range raffles {
+		rParticipants := s.store.ListParticipantsByRaffle(rf.ID)
+		rCodes := s.store.ListInviteCodesByRaffle(rf.ID)
+		unused := 0
+		for _, c := range rCodes {
+			if !c.Used {
+				unused++
+			}
+		}
+		raffleSummaries[i] = raffleSummary{
+			Event:            rf,
+			ParticipantCount: len(rParticipants),
+			UnusedCodes:      unused,
+			IsActive:         rf.ID == event.ID,
+		}
+	}
+
+	participants := s.store.ListParticipantsByRaffle(event.ID)
 	sort.Slice(participants, func(i, j int) bool {
 		return participants[i].RegisteredAt.Before(participants[j].RegisteredAt)
 	})
@@ -567,7 +664,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	codes := s.store.ListInviteCodes()
+	codes := s.store.ListInviteCodesByRaffle(event.ID)
 	sort.Slice(codes, func(i, j int) bool {
 		return codes[i].CreatedAt.Before(codes[j].CreatedAt)
 	})
@@ -597,21 +694,70 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.render(w, "admin.html", map[string]any{
-		"Title":            "Panel del Organizador",
+		"Title":            "Panel del Organizador - " + event.Title,
 		"EventTitle":       event.Title,
 		"EventDescription": event.Description,
 		"IsAuthenticated":  true,
 		"Event":            event,
+		"Raffles":          raffleSummaries,
+		"CanDeleteRaffle":  len(raffleSummaries) > 1,
 		"Participants":     pViews,
 		"InviteCodes":      cViews,
 		"Stats": map[string]int{
 			"ParticipantCount": len(participants),
 			"TotalCodes":       len(codes),
 			"UnusedCodes":      unusedCount,
+			"RaffleCount":      len(raffles),
 		},
 		"Error":   r.URL.Query().Get("error"),
 		"Success": r.URL.Query().Get("success"),
 	})
+}
+
+// handleAdminCreateRaffle creates a new independent raffle under the same admin
+func (s *Server) handleAdminCreateRaffle(w http.ResponseWriter, r *http.Request) {
+	title := strings.TrimSpace(r.FormValue("title"))
+	desc := strings.TrimSpace(r.FormValue("description"))
+	budget := strings.TrimSpace(r.FormValue("budget"))
+	initialCodesStr := strings.TrimSpace(r.FormValue("initial_codes"))
+
+	raffle, err := s.store.CreateRaffle(title, desc, budget)
+	if err != nil {
+		s.adminRedirect(w, r, "", "error", "Error al crear sorteo: "+err.Error())
+		return
+	}
+
+	initialCodes := 5
+	if initialCodesStr != "" {
+		if n, parseErr := strconv.Atoi(initialCodesStr); parseErr == nil && n >= 0 {
+			initialCodes = n
+		}
+	}
+	if initialCodes > 100 {
+		initialCodes = 100
+	}
+	if initialCodes > 0 {
+		_, _ = s.store.GenerateInviteCodesForRaffle(raffle.ID, initialCodes)
+	}
+
+	log.Printf("[SORTEO CREADO] Nuevo sorteo '%s' (%s) con %d códigos iniciales", raffle.Title, raffle.ID, initialCodes)
+	s.adminRedirect(w, r, raffle.ID, "success", fmt.Sprintf("¡Sorteo '%s' creado con éxito!", raffle.Title))
+}
+
+// handleAdminDeleteRaffle removes a raffle and all its members/codes
+func (s *Server) handleAdminDeleteRaffle(w http.ResponseWriter, r *http.Request) {
+	raffleID := strings.TrimSpace(r.FormValue("raffle_id"))
+	if raffleID == "" {
+		s.adminRedirect(w, r, "", "error", "Sorteo inválido.")
+		return
+	}
+
+	if err := s.store.DeleteRaffle(raffleID); err != nil {
+		s.adminRedirect(w, r, raffleID, "error", err.Error())
+		return
+	}
+
+	s.adminRedirect(w, r, "", "success", "Sorteo eliminado junto con sus participantes y enlaces.")
 }
 
 // handleAdminLogout logs out the admin
@@ -626,8 +772,9 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin?success=Sesión+de+organizador+cerrada.", http.StatusSeeOther)
 }
 
-// handleAdminGenerateCodes generates new invite codes
+// handleAdminGenerateCodes generates new invite codes for the selected raffle
 func (s *Server) handleAdminGenerateCodes(w http.ResponseWriter, r *http.Request) {
+	raffleID := s.resolveAdminRaffleID(r)
 	countStr := r.FormValue("count")
 	count, err := strconv.Atoi(countStr)
 	if err != nil || count <= 0 {
@@ -637,86 +784,141 @@ func (s *Server) handleAdminGenerateCodes(w http.ResponseWriter, r *http.Request
 		count = 100
 	}
 
-	newCodes, err := s.store.GenerateInviteCodes(count)
+	newCodes, err := s.store.GenerateInviteCodesForRaffle(raffleID, count)
 	if err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape("Error al generar códigos: "+err.Error()), http.StatusSeeOther)
+		s.adminRedirect(w, r, raffleID, "error", "Error al generar códigos: "+err.Error())
 		return
 	}
 
-	http.Redirect(w, r, fmt.Sprintf("/admin?success=¡Se+generaron+con+éxito+%d+enlaces+de+invitación+nuevos!", len(newCodes)), http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", fmt.Sprintf("¡Se generaron con éxito %d enlaces de invitación nuevos!", len(newCodes)))
 }
 
-// handleAdminRoll executes the draw!
+// handleAdminRoll executes the draw strictly for the selected raffle
 func (s *Server) handleAdminRoll(w http.ResponseWriter, r *http.Request) {
-	participants := s.store.ListParticipants()
+	raffleID := s.resolveAdminRaffleID(r)
+	participants := s.store.ListParticipantsByRaffle(raffleID)
 
 	assignments, err := logic.PerformDraw(participants)
 	if err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape("Error en el sorteo: "+err.Error()), http.StatusSeeOther)
+		s.adminRedirect(w, r, raffleID, "error", "Error en el sorteo: "+err.Error())
 		return
 	}
 
-	if err := s.store.SaveDrawResults(assignments); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape("Error al guardar los resultados: "+err.Error()), http.StatusSeeOther)
+	if err := s.store.SaveDrawResultsForRaffle(raffleID, assignments); err != nil {
+		s.adminRedirect(w, r, raffleID, "error", "Error al guardar los resultados: "+err.Error())
 		return
 	}
 
-	log.Printf("[SORTEO REALIZADO] ¡%d participantes asignados con éxito!", len(assignments))
+	log.Printf("[SORTEO REALIZADO] ¡%d participantes asignados con éxito en el sorteo %s!", len(assignments), raffleID)
 
-	http.Redirect(w, r, "/admin?success=¡Sorteo+del+intercambio+realizado+con+éxito!+Los+participantes+ya+pueden+ver+a+quién+les+tocó.", http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", "¡Sorteo del intercambio realizado con éxito! Los participantes ya pueden ver a quién les tocó.")
 }
 
-// handleAdminResetDraw resets the draw to allow re-registering or re-drawing
+// handleAdminResetDraw resets the draw for the selected raffle
 func (s *Server) handleAdminResetDraw(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.ResetDraw(); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape("Error al reiniciar el sorteo: "+err.Error()), http.StatusSeeOther)
+	raffleID := s.resolveAdminRaffleID(r)
+	if err := s.store.ResetDrawForRaffle(raffleID); err != nil {
+		s.adminRedirect(w, r, raffleID, "error", "Error al reiniciar el sorteo: "+err.Error())
 		return
 	}
 
-	http.Redirect(w, r, "/admin?success=El+sorteo+ha+sido+reiniciado.+El+registro+está+abierto+nuevamente.", http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", "El sorteo ha sido reiniciado. El registro está abierto nuevamente.")
 }
 
 // handleAdminDeleteParticipant removes a participant before the draw
 func (s *Server) handleAdminDeleteParticipant(w http.ResponseWriter, r *http.Request) {
+	explicitRaffleID := strings.TrimSpace(r.FormValue("raffle_id"))
+	if explicitRaffleID == "" {
+		explicitRaffleID = strings.TrimSpace(r.URL.Query().Get("raffle"))
+	}
+	raffleID := explicitRaffleID
+	if p, ok := s.store.GetParticipant(r.FormValue("participant_id")); ok {
+		if explicitRaffleID != "" && p.RaffleID != explicitRaffleID {
+			s.adminRedirect(w, r, explicitRaffleID, "error", "El participante no pertenece a este sorteo.")
+			return
+		}
+		if raffleID == "" {
+			raffleID = p.RaffleID
+		}
+	}
+	if raffleID == "" {
+		raffleID = s.store.GetDefaultRaffle().ID
+	}
+
 	pID := r.FormValue("participant_id")
 	if err := s.store.DeleteParticipant(pID); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		s.adminRedirect(w, r, raffleID, "error", err.Error())
 		return
 	}
 
-	http.Redirect(w, r, "/admin?success=Participante+eliminado+del+intercambio.", http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", "Participante eliminado del intercambio.")
 }
 
-// handleAdminUpdateEvent updates editable event metadata
+// handleAdminUpdateEvent updates editable raffle metadata
 func (s *Server) handleAdminUpdateEvent(w http.ResponseWriter, r *http.Request) {
+	raffleID := s.resolveAdminRaffleID(r)
 	title := r.FormValue("title")
 	desc := r.FormValue("description")
 	budget := r.FormValue("budget")
 
-	if err := s.store.UpdateEvent(title, desc, budget); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+	if err := s.store.UpdateRaffle(raffleID, title, desc, budget); err != nil {
+		s.adminRedirect(w, r, raffleID, "error", err.Error())
 		return
 	}
 
-	http.Redirect(w, r, "/admin?success=¡Configuración+del+intercambio+actualizada+con+éxito!", http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", "¡Configuración del intercambio actualizada con éxito!")
 }
 
 // handleAdminUnlockCode allows a registered code to be used one more time on a new browser/device
 func (s *Server) handleAdminUnlockCode(w http.ResponseWriter, r *http.Request) {
+	explicitRaffleID := strings.TrimSpace(r.FormValue("raffle_id"))
+	if explicitRaffleID == "" {
+		explicitRaffleID = strings.TrimSpace(r.URL.Query().Get("raffle"))
+	}
+	raffleID := explicitRaffleID
 	code := r.FormValue("code")
+	if inv, ok := s.store.GetInviteCode(code); ok {
+		if explicitRaffleID != "" && inv.RaffleID != explicitRaffleID {
+			s.adminRedirect(w, r, explicitRaffleID, "error", "El código no pertenece a este sorteo.")
+			return
+		}
+		if raffleID == "" {
+			raffleID = inv.RaffleID
+		}
+	}
+	if raffleID == "" {
+		raffleID = s.store.GetDefaultRaffle().ID
+	}
 	if err := s.store.UnlockInviteCode(code); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		s.adminRedirect(w, r, raffleID, "error", err.Error())
 		return
 	}
-	http.Redirect(w, r, fmt.Sprintf("/admin?success=Enlace+desbloqueado+para+el+código+%s.+Ahora+puede+abrirse+en+un+nuevo+dispositivo.", url.QueryEscape(code)), http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", fmt.Sprintf("Enlace desbloqueado para el código %s. Ahora puede abrirse en un nuevo dispositivo.", code))
 }
 
 // handleAdminLockCode re-locks a code that was previously unlocked
 func (s *Server) handleAdminLockCode(w http.ResponseWriter, r *http.Request) {
+	explicitRaffleID := strings.TrimSpace(r.FormValue("raffle_id"))
+	if explicitRaffleID == "" {
+		explicitRaffleID = strings.TrimSpace(r.URL.Query().Get("raffle"))
+	}
+	raffleID := explicitRaffleID
 	code := r.FormValue("code")
+	if inv, ok := s.store.GetInviteCode(code); ok {
+		if explicitRaffleID != "" && inv.RaffleID != explicitRaffleID {
+			s.adminRedirect(w, r, explicitRaffleID, "error", "El código no pertenece a este sorteo.")
+			return
+		}
+		if raffleID == "" {
+			raffleID = inv.RaffleID
+		}
+	}
+	if raffleID == "" {
+		raffleID = s.store.GetDefaultRaffle().ID
+	}
 	if err := s.store.LockInviteCode(code); err != nil {
-		http.Redirect(w, r, "/admin?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		s.adminRedirect(w, r, raffleID, "error", err.Error())
 		return
 	}
-	http.Redirect(w, r, fmt.Sprintf("/admin?success=Enlace+bloqueado+para+el+código+%s.", url.QueryEscape(code)), http.StatusSeeOther)
+	s.adminRedirect(w, r, raffleID, "success", fmt.Sprintf("Enlace bloqueado para el código %s.", code))
 }

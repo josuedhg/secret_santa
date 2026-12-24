@@ -18,13 +18,17 @@ import (
 )
 
 var (
-	ErrCodeNotFound        = errors.New("código de invitación no encontrado")
-	ErrCodeAlreadyUsed     = errors.New("este código de invitación ya ha sido utilizado")
-	ErrRegistrationClosed  = errors.New("el registro está cerrado porque el sorteo ya se realizó")
-	ErrNameRequired        = errors.New("el nombre no puede estar vacío")
-	ErrNameTaken           = errors.New("este nombre ya ha sido registrado por otro participante")
-	ErrParticipantNotFound = errors.New("participante no encontrado")
-	ErrCannotDeleteDrawn   = errors.New("no se pueden eliminar participantes después de realizado el sorteo")
+	ErrCodeNotFound           = errors.New("código de invitación no encontrado")
+	ErrCodeAlreadyUsed        = errors.New("este código de invitación ya ha sido utilizado")
+	ErrRegistrationClosed     = errors.New("el registro está cerrado porque el sorteo ya se realizó")
+	ErrNameRequired           = errors.New("el nombre no puede estar vacío")
+	ErrNameTaken              = errors.New("este nombre ya ha sido registrado por otro participante en este sorteo")
+	ErrParticipantNotFound    = errors.New("participante no encontrado")
+	ErrCannotDeleteDrawn      = errors.New("no se pueden eliminar participantes después de realizado el sorteo")
+	ErrRaffleNotFound         = errors.New("sorteo no encontrado")
+	ErrRaffleTitleRequired    = errors.New("el título del sorteo no puede estar vacío")
+	ErrCannotDeleteLastRaffle = errors.New("no se puede eliminar el único sorteo existente")
+	ErrCrossRaffleAssignment  = errors.New("asignación inválida entre diferentes sorteos")
 )
 
 type Store struct {
@@ -57,17 +61,23 @@ func GenerateID() string {
 
 // NewStore initializes or loads the storage
 func NewStore(filePath string, defaultAdminKey string) (*Store, error) {
+	defaultEvent := models.Event{
+		ID:          GenerateID(),
+		Title:       "Intercambio de Regalos 🎁",
+		Description: "¡Bienvenidos a nuestro intercambio navideño!",
+		Budget:      "$25 - $30",
+		Status:      models.StatusRegistering,
+		CreatedAt:   time.Now(),
+		AdminKey:    defaultAdminKey,
+	}
+
 	s := &Store{
 		filePath: filePath,
 		state: models.AppState{
-			Event: models.Event{
-				ID:          GenerateID(),
-				Title:       "Intercambio de Regalos 🎁",
-				Description: "¡Bienvenidos a nuestro intercambio navideño!",
-				Budget:      "$25 - $30",
-				Status:      models.StatusRegistering,
-				CreatedAt:   time.Now(),
-				AdminKey:    defaultAdminKey,
+			AdminKey: defaultAdminKey,
+			Event:    defaultEvent,
+			Raffles: map[string]models.Event{
+				defaultEvent.ID: defaultEvent,
 			},
 			InviteCodes:  make(map[string]models.InviteCode),
 			Participants: make(map[string]models.Participant),
@@ -79,9 +89,12 @@ func NewStore(filePath string, defaultAdminKey string) (*Store, error) {
 	}
 
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		if s.state.Event.AdminKey == "" {
-			s.state.Event.AdminKey = GenerateRandomString(12)
+		if s.state.AdminKey == "" {
+			s.state.AdminKey = GenerateRandomString(12)
 		}
+		defaultEvent.AdminKey = s.state.AdminKey
+		s.state.Event = defaultEvent
+		s.state.Raffles[defaultEvent.ID] = defaultEvent
 		if err := s.saveLocked(); err != nil {
 			return nil, fmt.Errorf("error al inicializar el almacenamiento: %w", err)
 		}
@@ -90,22 +103,119 @@ func NewStore(filePath string, defaultAdminKey string) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error al leer el archivo de datos: %w", err)
 		}
-		if err := json.Unmarshal(data, &s.state); err != nil {
+		var loaded models.AppState
+		if err := json.Unmarshal(data, &loaded); err != nil {
 			return nil, fmt.Errorf("error al deserializar el estado: %w", err)
 		}
+		s.state = loaded
+
+		dirty := false
 		if s.state.InviteCodes == nil {
 			s.state.InviteCodes = make(map[string]models.InviteCode)
 		}
 		if s.state.Participants == nil {
 			s.state.Participants = make(map[string]models.Participant)
 		}
-		if defaultAdminKey != "" && s.state.Event.AdminKey != defaultAdminKey {
-			s.state.Event.AdminKey = defaultAdminKey
+		if s.state.Raffles == nil {
+			s.state.Raffles = make(map[string]models.Event)
+		}
+
+		// Migrate legacy AdminKey
+		if s.state.AdminKey == "" {
+			if s.state.Event.AdminKey != "" {
+				s.state.AdminKey = s.state.Event.AdminKey
+			} else if defaultAdminKey != "" {
+				s.state.AdminKey = defaultAdminKey
+			} else {
+				s.state.AdminKey = GenerateRandomString(12)
+			}
+			dirty = true
+		}
+		if defaultAdminKey != "" && s.state.AdminKey != defaultAdminKey {
+			s.state.AdminKey = defaultAdminKey
+			dirty = true
+		}
+
+		// Migrate legacy single Event into Raffles map
+		if len(s.state.Raffles) == 0 {
+			legacy := s.state.Event
+			if legacy.ID == "" {
+				legacy.ID = GenerateID()
+				legacy.Title = "Intercambio de Regalos 🎁"
+				legacy.Description = "¡Bienvenidos a nuestro intercambio navideño!"
+				legacy.Budget = "$25 - $30"
+				legacy.Status = models.StatusRegistering
+				legacy.CreatedAt = time.Now()
+			}
+			legacy.AdminKey = s.state.AdminKey
+			s.state.Raffles[legacy.ID] = legacy
+			s.state.Event = legacy
+			dirty = true
+		}
+
+		// Backfill RaffleID on legacy invite codes and participants
+		defID := s.defaultRaffleIDLocked()
+		for code, inv := range s.state.InviteCodes {
+			if inv.RaffleID == "" {
+				inv.RaffleID = defID
+				s.state.InviteCodes[code] = inv
+				dirty = true
+			}
+		}
+		for id, p := range s.state.Participants {
+			if p.RaffleID == "" {
+				p.RaffleID = defID
+				s.state.Participants[id] = p
+				dirty = true
+			}
+		}
+
+		s.syncLegacyEventLocked()
+		if dirty {
 			_ = s.saveLocked()
 		}
 	}
 
 	return s, nil
+}
+
+func (s *Store) defaultRaffleIDLocked() string {
+	if s.state.Event.ID != "" {
+		if _, ok := s.state.Raffles[s.state.Event.ID]; ok {
+			return s.state.Event.ID
+		}
+	}
+	raffles := s.listRafflesLocked()
+	if len(raffles) == 0 {
+		return ""
+	}
+	return raffles[0].ID
+}
+
+func (s *Store) listRafflesLocked() []models.Event {
+	raffles := make([]models.Event, 0, len(s.state.Raffles))
+	for _, r := range s.state.Raffles {
+		r.AdminKey = s.state.AdminKey
+		raffles = append(raffles, r)
+	}
+	sort.Slice(raffles, func(i, j int) bool {
+		if !raffles[i].CreatedAt.Equal(raffles[j].CreatedAt) {
+			return raffles[i].CreatedAt.Before(raffles[j].CreatedAt)
+		}
+		return raffles[i].ID < raffles[j].ID
+	})
+	return raffles
+}
+
+func (s *Store) syncLegacyEventLocked() {
+	defID := s.defaultRaffleIDLocked()
+	if defID != "" {
+		ev := s.state.Raffles[defID]
+		ev.AdminKey = s.state.AdminKey
+		s.state.Event = ev
+	} else {
+		s.state.Event = models.Event{AdminKey: s.state.AdminKey}
+	}
 }
 
 func (s *Store) saveLocked() error {
@@ -126,33 +236,161 @@ func (s *Store) saveLocked() error {
 	return nil
 }
 
-// GetEvent returns a copy of the event details
-func (s *Store) GetEvent() models.Event {
+// GetAdminKey returns the shared organizer admin key
+func (s *Store) GetAdminKey() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.Event
+	return s.state.AdminKey
 }
 
-// UpdateEvent updates editable event properties
-func (s *Store) UpdateEvent(title, description, budget string) error {
+// GetEvent returns a copy of the default event/raffle details
+func (s *Store) GetEvent() models.Event {
+	return s.GetDefaultRaffle()
+}
+
+// GetDefaultRaffle returns the oldest/default raffle
+func (s *Store) GetDefaultRaffle() models.Event {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	defID := s.defaultRaffleIDLocked()
+	if defID == "" {
+		return models.Event{AdminKey: s.state.AdminKey}
+	}
+	ev := s.state.Raffles[defID]
+	ev.AdminKey = s.state.AdminKey
+	return ev
+}
+
+// ListRaffles returns all raffles sorted by creation time
+func (s *Store) ListRaffles() []models.Event {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.listRafflesLocked()
+}
+
+// GetRaffle looks up a raffle by its ID
+func (s *Store) GetRaffle(raffleID string) (models.Event, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.state.Raffles[raffleID]
+	if ok {
+		r.AdminKey = s.state.AdminKey
+	}
+	return r, ok
+}
+
+// CreateRaffle creates a new independent raffle managed by the same admin
+func (s *Store) CreateRaffle(title, description, budget string) (*models.Event, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return nil, ErrRaffleTitleRequired
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.state.Event.Title = strings.TrimSpace(title)
-	s.state.Event.Description = strings.TrimSpace(description)
-	s.state.Event.Budget = strings.TrimSpace(budget)
+	raffle := models.Event{
+		ID:          GenerateID(),
+		Title:       cleanTitle,
+		Description: strings.TrimSpace(description),
+		Budget:      strings.TrimSpace(budget),
+		Status:      models.StatusRegistering,
+		CreatedAt:   time.Now(),
+		AdminKey:    s.state.AdminKey,
+	}
+
+	s.state.Raffles[raffle.ID] = raffle
+	s.syncLegacyEventLocked()
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+
+	return &raffle, nil
+}
+
+// UpdateEvent updates editable properties on the default raffle
+func (s *Store) UpdateEvent(title, description, budget string) error {
+	s.mu.Lock()
+	defID := s.defaultRaffleIDLocked()
+	s.mu.Unlock()
+	return s.UpdateRaffle(defID, title, description, budget)
+}
+
+// UpdateRaffle updates editable properties on a specific raffle
+func (s *Store) UpdateRaffle(raffleID, title, description, budget string) error {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return ErrRaffleTitleRequired
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raffle, ok := s.state.Raffles[raffleID]
+	if !ok {
+		return ErrRaffleNotFound
+	}
+
+	raffle.Title = cleanTitle
+	raffle.Description = strings.TrimSpace(description)
+	raffle.Budget = strings.TrimSpace(budget)
+	raffle.AdminKey = s.state.AdminKey
+
+	s.state.Raffles[raffleID] = raffle
+	s.syncLegacyEventLocked()
 
 	return s.saveLocked()
 }
 
-// GenerateInviteCodes creates n unique invite codes
+// DeleteRaffle deletes a raffle along with all of its invite codes and participants
+func (s *Store) DeleteRaffle(raffleID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.state.Raffles[raffleID]; !ok {
+		return ErrRaffleNotFound
+	}
+	if len(s.state.Raffles) <= 1 {
+		return ErrCannotDeleteLastRaffle
+	}
+
+	delete(s.state.Raffles, raffleID)
+	for code, inv := range s.state.InviteCodes {
+		if inv.RaffleID == raffleID {
+			delete(s.state.InviteCodes, code)
+		}
+	}
+	for id, p := range s.state.Participants {
+		if p.RaffleID == raffleID {
+			delete(s.state.Participants, id)
+		}
+	}
+
+	s.syncLegacyEventLocked()
+	return s.saveLocked()
+}
+
+// GenerateInviteCodes creates n unique invite codes for the default raffle
 func (s *Store) GenerateInviteCodes(count int) ([]models.InviteCode, error) {
+	s.mu.RLock()
+	defID := s.defaultRaffleIDLocked()
+	s.mu.RUnlock()
+	return s.GenerateInviteCodesForRaffle(defID, count)
+}
+
+// GenerateInviteCodesForRaffle creates n unique invite codes scoped to a specific raffle
+func (s *Store) GenerateInviteCodesForRaffle(raffleID string, count int) ([]models.InviteCode, error) {
 	if count <= 0 {
 		return nil, nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if _, ok := s.state.Raffles[raffleID]; !ok {
+		return nil, ErrRaffleNotFound
+	}
 
 	newCodes := make([]models.InviteCode, 0, count)
 	for i := 0; i < count; i++ {
@@ -166,6 +404,7 @@ func (s *Store) GenerateInviteCodes(count int) ([]models.InviteCode, error) {
 
 		inv := models.InviteCode{
 			Code:      code,
+			RaffleID:  raffleID,
 			CreatedAt: time.Now(),
 			Used:      false,
 		}
@@ -201,6 +440,20 @@ func (s *Store) ListInviteCodes() []models.InviteCode {
 	return result
 }
 
+// ListInviteCodesByRaffle returns all invite codes belonging to a specific raffle
+func (s *Store) ListInviteCodesByRaffle(raffleID string) []models.InviteCode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]models.InviteCode, 0)
+	for _, c := range s.state.InviteCodes {
+		if c.RaffleID == raffleID {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
 // RegisterParticipant claims an invite code and registers a new titular participant
 func (s *Store) RegisterParticipant(code, name, wishlist string) (*models.Participant, error) {
 	cleanCode := strings.ToUpper(strings.TrimSpace(code))
@@ -214,10 +467,6 @@ func (s *Store) RegisterParticipant(code, name, wishlist string) (*models.Partic
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state.Event.Status == models.StatusDrawn {
-		return nil, ErrRegistrationClosed
-	}
-
 	inv, exists := s.state.InviteCodes[cleanCode]
 	if !exists {
 		return nil, ErrCodeNotFound
@@ -226,9 +475,17 @@ func (s *Store) RegisterParticipant(code, name, wishlist string) (*models.Partic
 		return nil, ErrCodeAlreadyUsed
 	}
 
-	// Regla: No se permiten nombres duplicados (comparación insensible a mayúsculas)
+	raffle, ok := s.state.Raffles[inv.RaffleID]
+	if !ok {
+		return nil, ErrRaffleNotFound
+	}
+	if raffle.Status == models.StatusDrawn {
+		return nil, ErrRegistrationClosed
+	}
+
+	// Regla: No se permiten nombres duplicados dentro del mismo sorteo (comparación insensible a mayúsculas)
 	for _, p := range s.state.Participants {
-		if strings.EqualFold(p.Name, cleanName) {
+		if p.RaffleID == inv.RaffleID && strings.EqualFold(p.Name, cleanName) {
 			return nil, fmt.Errorf("%w: '%s'", ErrNameTaken, cleanName)
 		}
 	}
@@ -238,6 +495,7 @@ func (s *Store) RegisterParticipant(code, name, wishlist string) (*models.Partic
 
 	participant := models.Participant{
 		ID:           pID,
+		RaffleID:     inv.RaffleID,
 		Name:         cleanName,
 		Wishlist:     cleanWishlist,
 		InviteCode:   cleanCode,
@@ -272,18 +530,22 @@ func (s *Store) AddFamilyMember(headID, name, wishlist string) (*models.Particip
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state.Event.Status == models.StatusDrawn {
-		return nil, ErrRegistrationClosed
-	}
-
 	head, exists := s.state.Participants[headID]
 	if !exists {
 		return nil, ErrParticipantNotFound
 	}
 
-	// Regla: No se permiten nombres duplicados en el evento
+	raffle, ok := s.state.Raffles[head.RaffleID]
+	if !ok {
+		return nil, ErrRaffleNotFound
+	}
+	if raffle.Status == models.StatusDrawn {
+		return nil, ErrRegistrationClosed
+	}
+
+	// Regla: No se permiten nombres duplicados en el mismo sorteo
 	for _, p := range s.state.Participants {
-		if strings.EqualFold(p.Name, cleanName) {
+		if p.RaffleID == head.RaffleID && strings.EqualFold(p.Name, cleanName) {
 			return nil, fmt.Errorf("%w: '%s'", ErrNameTaken, cleanName)
 		}
 	}
@@ -300,6 +562,7 @@ func (s *Store) AddFamilyMember(headID, name, wishlist string) (*models.Particip
 
 	member := models.Participant{
 		ID:           mID,
+		RaffleID:     head.RaffleID,
 		Name:         cleanName,
 		Wishlist:     cleanWishlist,
 		InviteCode:   head.InviteCode,
@@ -354,18 +617,26 @@ func (s *Store) DeleteFamilyMember(headID, memberID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state.Event.Status == models.StatusDrawn {
-		return ErrCannotDeleteDrawn
-	}
-
 	head, exists := s.state.Participants[headID]
 	if !exists {
 		return ErrParticipantNotFound
 	}
 
+	raffle, ok := s.state.Raffles[head.RaffleID]
+	if !ok {
+		return ErrRaffleNotFound
+	}
+	if raffle.Status == models.StatusDrawn {
+		return ErrCannotDeleteDrawn
+	}
+
 	member, exists := s.state.Participants[memberID]
 	if !exists {
 		return ErrParticipantNotFound
+	}
+
+	if head.RaffleID != member.RaffleID {
+		return errors.New("no autorizado para eliminar este participante")
 	}
 
 	headFam := head.FamilyID
@@ -454,6 +725,20 @@ func (s *Store) ListParticipants() []models.Participant {
 	return result
 }
 
+// ListParticipantsByRaffle returns all registered participants for a specific raffle
+func (s *Store) ListParticipantsByRaffle(raffleID string) []models.Participant {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]models.Participant, 0)
+	for _, p := range s.state.Participants {
+		if p.RaffleID == raffleID {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
 // DeleteParticipant removes a participant before the draw.
 // If the participant is the head of a family, it deletes all family members and frees up their invite code.
 // If the participant is an extra family member, only that member is removed.
@@ -461,13 +746,17 @@ func (s *Store) DeleteParticipant(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state.Event.Status == models.StatusDrawn {
-		return ErrCannotDeleteDrawn
-	}
-
 	p, exists := s.state.Participants[id]
 	if !exists {
 		return ErrParticipantNotFound
+	}
+
+	raffle, ok := s.state.Raffles[p.RaffleID]
+	if !ok {
+		return ErrRaffleNotFound
+	}
+	if raffle.Status == models.StatusDrawn {
+		return ErrCannotDeleteDrawn
 	}
 
 	// Si es el titular (o el único con ese código):
@@ -477,13 +766,13 @@ func (s *Store) DeleteParticipant(id string) error {
 			familyID = p.ID
 		}
 
-		// Eliminar todos los miembros de este núcleo familiar
+		// Eliminar todos los miembros de este núcleo familiar dentro del mismo sorteo
 		for otherID, otherP := range s.state.Participants {
 			otherFam := otherP.FamilyID
 			if otherFam == "" {
 				otherFam = otherP.ID
 			}
-			if otherFam == familyID {
+			if otherP.RaffleID == p.RaffleID && otherFam == familyID {
 				delete(s.state.Participants, otherID)
 			}
 		}
@@ -502,43 +791,86 @@ func (s *Store) DeleteParticipant(id string) error {
 	return s.saveLocked()
 }
 
-// SaveDrawResults commits the draw assignments and sets the event status to drawn
+// SaveDrawResults commits the draw assignments for the default raffle
 func (s *Store) SaveDrawResults(assignments map[string]string) error {
+	s.mu.RLock()
+	defID := s.defaultRaffleIDLocked()
+	s.mu.RUnlock()
+	return s.SaveDrawResultsForRaffle(defID, assignments)
+}
+
+// SaveDrawResultsForRaffle commits draw assignments scoped strictly to a single raffle
+func (s *Store) SaveDrawResultsForRaffle(raffleID string, assignments map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state.Event.Status == models.StatusDrawn {
+	raffle, ok := s.state.Raffles[raffleID]
+	if !ok {
+		return ErrRaffleNotFound
+	}
+	if raffle.Status == models.StatusDrawn {
 		return ErrRegistrationClosed
 	}
 
-	now := time.Now()
-	s.state.Event.Status = models.StatusDrawn
-	s.state.Event.DrawnAt = &now
-
+	// Validar que todos los participantes pertenezcan estrictamente a este sorteo
 	for giverID, receiverID := range assignments {
-		p, exists := s.state.Participants[giverID]
-		if exists {
-			p.ReceiverID = receiverID
-			s.state.Participants[giverID] = p
+		giver, okG := s.state.Participants[giverID]
+		receiver, okR := s.state.Participants[receiverID]
+		if !okG || !okR || giver.RaffleID != raffleID || receiver.RaffleID != raffleID {
+			return ErrCrossRaffleAssignment
+		}
+		if giverID == receiverID {
+			return fmt.Errorf("autoasignación detectada para %s", giver.Name)
 		}
 	}
 
+	now := time.Now()
+	raffle.Status = models.StatusDrawn
+	raffle.DrawnAt = &now
+	raffle.AdminKey = s.state.AdminKey
+	s.state.Raffles[raffleID] = raffle
+
+	for giverID, receiverID := range assignments {
+		p := s.state.Participants[giverID]
+		p.ReceiverID = receiverID
+		s.state.Participants[giverID] = p
+	}
+
+	s.syncLegacyEventLocked()
 	return s.saveLocked()
 }
 
-// ResetDraw allows resetting the draw back to registering if needed (admin feature)
+// ResetDraw allows resetting the draw for the default raffle
 func (s *Store) ResetDraw() error {
+	s.mu.RLock()
+	defID := s.defaultRaffleIDLocked()
+	s.mu.RUnlock()
+	return s.ResetDrawForRaffle(defID)
+}
+
+// ResetDrawForRaffle resets a specific raffle back to registering state
+func (s *Store) ResetDrawForRaffle(raffleID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.state.Event.Status = models.StatusRegistering
-	s.state.Event.DrawnAt = nil
-
-	for id, p := range s.state.Participants {
-		p.ReceiverID = ""
-		s.state.Participants[id] = p
+	raffle, ok := s.state.Raffles[raffleID]
+	if !ok {
+		return ErrRaffleNotFound
 	}
 
+	raffle.Status = models.StatusRegistering
+	raffle.DrawnAt = nil
+	raffle.AdminKey = s.state.AdminKey
+	s.state.Raffles[raffleID] = raffle
+
+	for id, p := range s.state.Participants {
+		if p.RaffleID == raffleID {
+			p.ReceiverID = ""
+			s.state.Participants[id] = p
+		}
+	}
+
+	s.syncLegacyEventLocked()
 	return s.saveLocked()
 }
 
@@ -619,9 +951,9 @@ func (s *Store) ClaimReclaim(code string) (*models.Participant, error) {
 	head.SessionToken = newToken
 	s.state.Participants[head.ID] = head
 
-	// Actualizar a los miembros familiares del mismo grupo para mantener consistencia
+	// Actualizar a los miembros familiares del mismo grupo y sorteo para mantener consistencia
 	for id, m := range s.state.Participants {
-		if m.FamilyID == head.FamilyID && m.ID != head.ID {
+		if m.RaffleID == head.RaffleID && m.FamilyID == head.FamilyID && m.ID != head.ID {
 			m.SessionToken = newToken
 			s.state.Participants[id] = m
 		}

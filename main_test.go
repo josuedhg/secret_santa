@@ -602,4 +602,153 @@ func TestAdminCanUnlockCodeForNewDevice(t *testing.T) {
 	}
 }
 
+func TestMultipleRafflesSameAdminIsolation(t *testing.T) {
+	_, store, mux, tmpDir := setupTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	raffle1 := store.GetDefaultRaffle()
+
+	// 1. Admin logs in and creates a second raffle via HTTP
+	form := url.Values{}
+	form.Set("title", "Sorteo Oficina")
+	form.Set("description", "Intercambio del equipo")
+	form.Set("budget", "$300")
+	form.Set("initial_codes", "3")
+
+	req := httptest.NewRequest("POST", "/admin/raffles?key=clave-secreta-organizador", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "success") {
+		t.Fatalf("falló creación de segundo sorteo: %d -> %s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	raffles := store.ListRaffles()
+	if len(raffles) != 2 {
+		t.Fatalf("se esperaban 2 sorteos, se obtuvieron %d", len(raffles))
+	}
+	var raffle2 models.Event
+	for _, r := range raffles {
+		if r.ID != raffle1.ID {
+			raffle2 = r
+		}
+	}
+
+	// 2. Generate codes for raffle1 and get codes for raffle2
+	codesR1, err := store.GenerateInviteCodesForRaffle(raffle1.ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codesR2 := store.ListInviteCodesByRaffle(raffle2.ID)
+	if len(codesR2) != 3 {
+		t.Fatalf("se esperaban 3 códigos iniciales en sorteo 2, se obtuvieron %d", len(codesR2))
+	}
+
+	// 3. Register participants in raffle1 ("Ana", "Beto") and raffle2 ("Ana", "Carlos", "Diana")
+	register := func(code, name string) *http.Cookie {
+		t.Helper()
+		f := url.Values{}
+		f.Set("name", name)
+		req := httptest.NewRequest("POST", "/join/"+code, strings.NewReader(f.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "/reveal") {
+			t.Fatalf("falló registro de %s (%s): %d -> %s", name, code, rec.Code, rec.Header().Get("Location"))
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "intercambio_session" {
+				return c
+			}
+		}
+		t.Fatalf("no se estableció cookie para %s", name)
+		return nil
+	}
+
+	anaR1Cookie := register(codesR1[0].Code, "Ana")
+	register(codesR1[1].Code, "Beto")
+	register(codesR2[0].Code, "Ana")
+	register(codesR2[1].Code, "Carlos")
+
+	// 4. Roll raffle1 only -> raffle2 must remain open so Diana can still join!
+	rollForm := url.Values{}
+	rollForm.Set("raffle_id", raffle1.ID)
+	req = httptest.NewRequest("POST", "/admin/roll?key=clave-secreta-organizador", strings.NewReader(rollForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "success") {
+		t.Fatalf("falló sorteo 1: %d -> %s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Diana can still join raffle2
+	register(codesR2[2].Code, "Diana")
+
+	// 5. Roll raffle2
+	rollForm.Set("raffle_id", raffle2.ID)
+	req = httptest.NewRequest("POST", "/admin/roll?key=clave-secreta-organizador", strings.NewReader(rollForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "success") {
+		t.Fatalf("falló sorteo 2: %d -> %s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 6. Verify strict gift isolation between raffles
+	for _, rf := range []models.Event{raffle1, raffle2} {
+		parts := store.ListParticipantsByRaffle(rf.ID)
+		pMap := make(map[string]models.Participant)
+		for _, p := range parts {
+			pMap[p.ID] = p
+		}
+		for _, p := range parts {
+			recP, ok := pMap[p.ReceiverID]
+			if !ok {
+				t.Fatalf("participante %s en sorteo %s recibió un destinatario de otro sorteo (%s)", p.Name, rf.Title, p.ReceiverID)
+			}
+			if recP.RaffleID != rf.ID || recP.ID == p.ID {
+				t.Fatalf("asignación inválida en sorteo %s: %s -> %s", rf.Title, p.Name, recP.Name)
+			}
+		}
+	}
+
+	// 7. Ana in raffle1 sees Beto and raffle1 title (never Carlos/Diana/raffle2)
+	req = httptest.NewRequest("GET", "/reveal", nil)
+	req.AddCookie(anaR1Cookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if !strings.Contains(body, "Beto") {
+		t.Fatal("Ana del sorteo 1 debería tener asignado a Beto")
+	}
+	if strings.Contains(body, "Carlos") || strings.Contains(body, "Diana") || strings.Contains(body, "Sorteo Oficina") {
+		t.Fatal("la vista de Ana del sorteo 1 no debería mostrar datos del sorteo 2")
+	}
+
+	// 8. Admin dashboard for raffle2 shows only raffle2 members
+	req = httptest.NewRequest("GET", "/admin?key=clave-secreta-organizador&raffle="+raffle2.ID, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	adminBody := rec.Body.String()
+	if !strings.Contains(adminBody, "Sorteo Oficina") || !strings.Contains(adminBody, "Carlos") || !strings.Contains(adminBody, "Diana") {
+		t.Fatal("el panel del sorteo 2 debería mostrar sus propios miembros")
+	}
+	if strings.Contains(adminBody, "Beto") {
+		t.Fatal("el panel del sorteo 2 no debería mostrar miembros del sorteo 1")
+	}
+
+	// 9. Reset raffle1 leaves raffle2 drawn
+	resetForm := url.Values{}
+	resetForm.Set("raffle_id", raffle1.ID)
+	req = httptest.NewRequest("POST", "/admin/reset-draw?key=clave-secreta-organizador", strings.NewReader(resetForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	r1After, _ := store.GetRaffle(raffle1.ID)
+	r2After, _ := store.GetRaffle(raffle2.ID)
+	if r1After.Status != models.StatusRegistering || r2After.Status != models.StatusDrawn {
+		t.Fatalf("reiniciar sorteo 1 no debió afectar al sorteo 2 (r1=%s, r2=%s)", r1After.Status, r2After.Status)
+	}
+}
+
 

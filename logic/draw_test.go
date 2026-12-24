@@ -156,3 +156,15 @@ func TestPerformDraw_IndividualParticipantsLegacy(t *testing.T) {
 		})
 	}
 }
+
+func TestPerformDraw_RejectsCrossRaffle(t *testing.T) {
+	participants := []models.Participant{
+		{ID: "1", RaffleID: "raffle-a", Name: "Alicia"},
+		{ID: "2", RaffleID: "raffle-b", Name: "Roberto"},
+	}
+
+	_, err := PerformDraw(participants)
+	if !errors.Is(err, ErrCrossRaffle) {
+		t.Fatalf("se esperaba ErrCrossRaffle, se obtuvo: %v", err)
+	}
+}

@@ -31,9 +31,9 @@ func main() {
 		log.Fatalf("Error al inicializar la base de datos: %v", err)
 	}
 
-	event := store.GetEvent()
+	adminKey := store.GetAdminKey()
 
-	// Si no hay códigos de invitación, genera 5 iniciales
+	// Si no hay códigos de invitación, genera 5 iniciales en el sorteo por defecto
 	if len(store.ListInviteCodes()) == 0 {
 		_, _ = store.GenerateInviteCodes(5)
 	}
@@ -66,8 +66,8 @@ func main() {
 	fmt.Println("==================================================================")
 	fmt.Printf(" Servidor activo en:        %s\n", cfg.BaseURL)
 	fmt.Printf(" Datos guardados en:        %s\n", cfg.DataPath)
-	fmt.Printf(" Clave del Organizador:     %s\n", event.AdminKey)
-	fmt.Printf(" Enlace directo organizador: %s/admin?key=%s\n", cfg.BaseURL, event.AdminKey)
+	fmt.Printf(" Clave del Organizador:     %s\n", adminKey)
+	fmt.Printf(" Enlace directo organizador: %s/admin?key=%s\n", cfg.BaseURL, adminKey)
 	fmt.Println("==================================================================")
 
 	// Cierre elegante

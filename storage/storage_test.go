@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"secret_santa/models"
 )
 
 func TestStoreFlow(t *testing.T) {
@@ -191,5 +194,157 @@ func TestStore_FamilyMembers(t *testing.T) {
 	inv, _ := store.GetInviteCode(codes[0].Code)
 	if inv.Used {
 		t.Fatal("expected invite code to be freed (Used=false)")
+	}
+}
+
+func TestStore_MultipleRafflesIsolationAndMigration(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "intercambio_multi_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dbPath := filepath.Join(tmpDir, "multi.json")
+	store, err := NewStore(dbPath, "shared-admin-key")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	r1 := store.GetDefaultRaffle()
+	r2, err := store.CreateRaffle("Oficina", "Intercambio del trabajo", "$500")
+	if err != nil {
+		t.Fatalf("failed to create second raffle: %v", err)
+	}
+
+	if store.GetAdminKey() != "shared-admin-key" || r1.AdminKey != "shared-admin-key" || r2.AdminKey != "shared-admin-key" {
+		t.Fatal("expected both raffles to share the same admin key")
+	}
+
+	codesR1, _ := store.GenerateInviteCodesForRaffle(r1.ID, 2)
+	codesR2, _ := store.GenerateInviteCodesForRaffle(r2.ID, 2)
+
+	// Same name allowed in different raffles
+	p1A, err := store.RegisterParticipant(codesR1[0].Code, "Ana", "Libro")
+	if err != nil {
+		t.Fatalf("failed to register Ana in r1: %v", err)
+	}
+	p2A, err := store.RegisterParticipant(codesR2[0].Code, "Ana", "Taza")
+	if err != nil {
+		t.Fatalf("expected same name Ana allowed in r2, got: %v", err)
+	}
+
+	p1B, err := store.RegisterParticipant(codesR1[1].Code, "Luis", "Café")
+	if err != nil {
+		t.Fatalf("failed to register Luis in r1: %v", err)
+	}
+	p2B, err := store.RegisterParticipant(codesR2[1].Code, "Sofía", "Chocolate")
+	if err != nil {
+		t.Fatalf("failed to register Sofía in r2: %v", err)
+	}
+
+	// Cross-raffle draw save must be rejected
+	err = store.SaveDrawResultsForRaffle(r1.ID, map[string]string{
+		p1A.ID: p2A.ID,
+		p2A.ID: p1A.ID,
+	})
+	if !errors.Is(err, ErrCrossRaffleAssignment) {
+		t.Fatalf("expected ErrCrossRaffleAssignment, got: %v", err)
+	}
+
+	// Valid draw in r1 should NOT close r2
+	if err := store.SaveDrawResultsForRaffle(r1.ID, map[string]string{
+		p1A.ID: p1B.ID,
+		p1B.ID: p1A.ID,
+	}); err != nil {
+		t.Fatalf("failed to save draw for r1: %v", err)
+	}
+
+	r1Reloaded, _ := store.GetRaffle(r1.ID)
+	r2Reloaded, _ := store.GetRaffle(r2.ID)
+	if r1Reloaded.Status != models.StatusDrawn {
+		t.Fatal("expected r1 to be drawn")
+	}
+	if r2Reloaded.Status != models.StatusRegistering {
+		t.Fatal("expected r2 to stay open for registration")
+	}
+
+	// Resetting r2 must not affect r1
+	if err := store.SaveDrawResultsForRaffle(r2.ID, map[string]string{
+		p2A.ID: p2B.ID,
+		p2B.ID: p2A.ID,
+	}); err != nil {
+		t.Fatalf("failed to save draw for r2: %v", err)
+	}
+	if err := store.ResetDrawForRaffle(r2.ID); err != nil {
+		t.Fatalf("failed to reset r2: %v", err)
+	}
+	p1AAfter, _ := store.GetParticipant(p1A.ID)
+	if p1AAfter.ReceiverID != p1B.ID {
+		t.Fatal("resetting r2 should not clear r1 assignments")
+	}
+
+	// Deleting r2 removes only r2 participants and codes
+	if err := store.DeleteRaffle(r2.ID); err != nil {
+		t.Fatalf("failed to delete r2: %v", err)
+	}
+	if len(store.ListParticipantsByRaffle(r2.ID)) != 0 || len(store.ListInviteCodesByRaffle(r2.ID)) != 0 {
+		t.Fatal("expected r2 participants and codes to be deleted")
+	}
+	if len(store.ListParticipantsByRaffle(r1.ID)) != 2 {
+		t.Fatal("expected r1 participants to remain untouched")
+	}
+	if err := store.DeleteRaffle(r1.ID); !errors.Is(err, ErrCannotDeleteLastRaffle) {
+		t.Fatalf("expected ErrCannotDeleteLastRaffle, got: %v", err)
+	}
+
+	// Legacy single-event JSON migration test
+	legacyPath := filepath.Join(tmpDir, "legacy.json")
+	legacyJSON := `{
+  "event": {
+    "id": "legacy-event-1",
+    "title": "Intercambio Viejo",
+    "description": "Desc",
+    "budget": "$20",
+    "status": "registering",
+    "created_at": "2026-11-16T10:28:18Z",
+    "admin_key": "LEGACYKEY123"
+  },
+  "invite_codes": {
+    "SANTA-AAAA-BBBB": {
+      "code": "SANTA-AAAA-BBBB",
+      "created_at": "2026-11-16T10:28:18Z",
+      "used": true,
+      "participant_id": "p-legacy-1"
+    }
+  },
+  "participants": {
+    "p-legacy-1": {
+      "id": "p-legacy-1",
+      "name": "Miguel",
+      "invite_code": "SANTA-AAAA-BBBB",
+      "family_id": "p-legacy-1",
+      "is_head": true,
+      "session_token": "tok-1",
+      "registered_at": "2026-11-16T10:30:00Z"
+    }
+  }
+}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := NewStore(legacyPath, "")
+	if err != nil {
+		t.Fatalf("failed to load legacy store: %v", err)
+	}
+	if migrated.GetAdminKey() != "LEGACYKEY123" {
+		t.Fatalf("expected migrated admin key LEGACYKEY123, got %s", migrated.GetAdminKey())
+	}
+	invLegacy, ok := migrated.GetInviteCode("SANTA-AAAA-BBBB")
+	if !ok || invLegacy.RaffleID != "legacy-event-1" {
+		t.Fatalf("expected legacy invite code migrated to legacy-event-1, got %+v", invLegacy)
+	}
+	pLegacy, ok := migrated.GetParticipant("p-legacy-1")
+	if !ok || pLegacy.RaffleID != "legacy-event-1" {
+		t.Fatalf("expected legacy participant migrated to legacy-event-1, got %+v", pLegacy)
 	}
 }

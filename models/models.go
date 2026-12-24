@@ -15,6 +15,7 @@ const (
 // InviteCode represents a single-use invitation code
 type InviteCode struct {
 	Code          string    `json:"code"`
+	RaffleID      string    `json:"raffle_id,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 	Used          bool      `json:"used"`
 	ParticipantID string    `json:"participant_id,omitempty"`
@@ -24,6 +25,7 @@ type InviteCode struct {
 // Participant represents a registered person in the Secret Santa
 type Participant struct {
 	ID           string    `json:"id"`
+	RaffleID     string    `json:"raffle_id,omitempty"`
 	Name         string    `json:"name"`
 	Wishlist     string    `json:"wishlist,omitempty"`
 	InviteCode   string    `json:"invite_code"`
@@ -55,7 +57,9 @@ type Event struct {
 
 // AppState represents the complete persisted database
 type AppState struct {
-	Event        Event                  `json:"event"`
+	AdminKey     string                 `json:"admin_key,omitempty"`
+	Event        Event                  `json:"event,omitempty"`
+	Raffles      map[string]Event       `json:"raffles,omitempty"`
 	InviteCodes  map[string]InviteCode  `json:"invite_codes"`
 	Participants map[string]Participant `json:"participants"`
 }

@@ -17,6 +17,7 @@ var (
 	ErrAlreadyDrawn          = errors.New("el intercambio ya ha sido sorteado")
 	ErrFamilyTooLarge        = errors.New("un grupo familiar tiene demasiados integrantes para realizar el sorteo")
 	ErrNoValidAssignment     = errors.New("no fue posible encontrar una asignación que respete todas las restricciones familiares")
+	ErrCrossRaffle           = errors.New("todos los participantes deben pertenecer al mismo sorteo")
 )
 
 // CryptoRandInt returns a secure random integer in [0, max)
@@ -61,6 +62,14 @@ func PerformDraw(participants []models.Participant) (map[string]string, error) {
 	n := len(participants)
 	if n < 2 {
 		return nil, ErrNotEnoughParticipants
+	}
+
+	// Regla: Todos los participantes deben pertenecer al mismo sorteo
+	baseRaffleID := participants[0].RaffleID
+	for _, p := range participants[1:] {
+		if p.RaffleID != baseRaffleID {
+			return nil, ErrCrossRaffle
+		}
 	}
 
 	// Regla 2: Comprobar nombres duplicados (insensible a mayúsculas y espacios en blanco)
@@ -197,6 +206,11 @@ func verifyDraw(participants []models.Participant, assignments map[string]string
 		receiver, okR := pMap[receiverID]
 		if !okG || !okR {
 			return fmt.Errorf("participante desconocido en asignación: %s -> %s", giverID, receiverID)
+		}
+
+		// Regla: No regalos entre diferentes sorteos
+		if giver.RaffleID != receiver.RaffleID {
+			return fmt.Errorf("%w: %s y %s pertenecen a sorteos distintos", ErrCrossRaffle, giver.Name, receiver.Name)
 		}
 
 		// Regla 1: No autoregalo

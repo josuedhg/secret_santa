@@ -21,11 +21,55 @@
   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px;">
     <div>
       <h2 style="font-size: 1.6rem; font-weight: 800;">Panel de Control del Organizador</h2>
-      <p style="color: var(--text-muted);">Administra las invitaciones, revisa a los participantes y realiza el sorteo.</p>
+      <p style="color: var(--text-muted);">Administra tus sorteos, invitaciones y participantes desde un mismo lugar.</p>
     </div>
     <div>
       <a href="/admin/logout" class="btn btn-outline btn-sm">Cerrar Sesión de Organizador</a>
     </div>
+  </div>
+
+  <!-- Raffle Switcher & Creator -->
+  <div class="card">
+    <div class="card-title">
+      <span>🎯 Tus Sorteos ({{.Stats.RaffleCount}})</span>
+    </div>
+
+    <div class="raffle-tabs">
+      {{range .Raffles}}
+        <a href="/admin?raffle={{.ID}}" class="raffle-tab {{if .IsActive}}active{{end}}">
+          <span class="raffle-tab-title">{{.Title}}</span>
+          <span class="raffle-tab-meta">
+            {{.ParticipantCount}} part. &bull;
+            {{if eq .Status "drawn"}}Sorteado{{else}}Abierto{{end}}
+          </span>
+        </a>
+      {{end}}
+    </div>
+
+    <details class="create-raffle-details">
+      <summary class="btn btn-secondary btn-sm">➕ Crear Nuevo Sorteo</summary>
+      <form method="POST" action="/admin/raffles" class="create-raffle-form">
+        <div class="form-group">
+          <label for="new_title">Título del Nuevo Sorteo <span style="color: var(--primary);">*</span></label>
+          <input type="text" id="new_title" name="title" placeholder="ej. Intercambio de la Oficina" required>
+        </div>
+        <div class="form-group">
+          <label for="new_description">Descripción / Indicaciones</label>
+          <textarea id="new_description" name="description" rows="2" placeholder="ej. Regalo sorpresa para la posada del equipo"></textarea>
+        </div>
+        <div style="display: flex; gap: 16px; flex-wrap: wrap;">
+          <div class="form-group" style="flex: 1; min-width: 180px;">
+            <label for="new_budget">Límite de Presupuesto</label>
+            <input type="text" id="new_budget" name="budget" placeholder="ej. $300 - $500">
+          </div>
+          <div class="form-group" style="flex: 1; min-width: 180px;">
+            <label for="new_initial_codes">Enlaces Iniciales a Generar</label>
+            <input type="number" id="new_initial_codes" name="initial_codes" value="5" min="0" max="100">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Crear Sorteo</button>
+      </form>
+    </details>
   </div>
 
   <!-- Stats Grid -->
@@ -75,6 +119,7 @@
       </div>
       <div style="display: flex; gap: 12px; flex-wrap: wrap;">
         <form method="POST" action="/admin/reset-draw" onsubmit="return confirm('ATENCIÓN: ¿Seguro que deseas reiniciar el sorteo? Se borrarán las parejas actuales y el registro se volverá a abrir.');">
+          <input type="hidden" name="raffle_id" value="{{.Event.ID}}">
           <button type="submit" class="btn btn-outline btn-danger">
             🔄 Reiniciar Sorteo (Reabrir Registro)
           </button>
@@ -100,7 +145,8 @@
           🎲 Realizar Sorteo (Esperando participantes)
         </button>
       {{else}}
-        <form method="POST" action="/admin/roll" onsubmit="return confirm('¿Listo para realizar el sorteo del intercambio? Esto asignará los destinatarios a los {{.Stats.ParticipantCount}} participantes.');">
+        <form method="POST" action="/admin/roll" onsubmit="return confirm('¿Listo para realizar el sorteo del intercambio? Esto asignará los destinatarios a los {{.Stats.ParticipantCount}} participantes de este sorteo.');">
+          <input type="hidden" name="raffle_id" value="{{.Event.ID}}">
           <button type="submit" class="btn btn-primary" style="font-size: 1.15rem; padding: 14px 28px;">
             🎲 ¡Realizar Sorteo del Intercambio! ({{.Stats.ParticipantCount}} Participantes)
           </button>
@@ -122,6 +168,7 @@
 
     {{if ne .Event.Status "drawn"}}
       <form method="POST" action="/admin/generate-codes" style="display: flex; gap: 12px; align-items: flex-end; margin-bottom: 24px; flex-wrap: wrap;">
+        <input type="hidden" name="raffle_id" value="{{.Event.ID}}">
         <div style="flex: 1; min-width: 180px;">
           <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);">Número de enlaces únicos a generar:</label>
           <input type="number" name="count" value="5" min="1" max="100" style="margin-top: 4px;">
@@ -176,6 +223,7 @@
                   {{if .Used}}
                     {{if .AllowReclaim}}
                       <form method="POST" action="/admin/lock-code" style="margin: 0;">
+                        <input type="hidden" name="raffle_id" value="{{$.Event.ID}}">
                         <input type="hidden" name="code" value="{{.Code}}">
                         <button type="submit" class="btn btn-outline btn-sm" title="Cancelar habilitación y volver a bloquear">
                           🔒 Bloquear
@@ -183,6 +231,7 @@
                       </form>
                     {{else}}
                       <form method="POST" action="/admin/unlock-code" style="margin: 0;">
+                        <input type="hidden" name="raffle_id" value="{{$.Event.ID}}">
                         <input type="hidden" name="code" value="{{.Code}}">
                         <button type="submit" class="btn btn-outline btn-sm" style="border-color: #f59e0b; color: #b45309;" title="Permite abrir este enlace en otro dispositivo para restaurar la sesión">
                           🔓 Habilitar nuevo dispositivo
@@ -262,6 +311,7 @@
               {{else}}
                 <td>
                   <form method="POST" action="/admin/delete-participant" onsubmit="return confirm('¿Eliminar a {{.Name}}?{{if .IsHead}} ¡Atención: Al ser titular, también se eliminarán sus familiares registrados y se liberará su enlace de invitación!{{end}}');">
+                    <input type="hidden" name="raffle_id" value="{{$.Event.ID}}">
                     <input type="hidden" name="participant_id" value="{{.ID}}">
                     <button type="submit" class="btn btn-outline btn-danger btn-sm">Eliminar</button>
                   </form>
@@ -287,6 +337,7 @@
     </div>
 
     <form method="POST" action="/admin/update-event">
+      <input type="hidden" name="raffle_id" value="{{.Event.ID}}">
       <div class="form-group">
         <label for="title">Título del Intercambio</label>
         <input type="text" id="title" name="title" value="{{.Event.Title}}" required>
@@ -299,8 +350,22 @@
         <label for="budget">Límite de Presupuesto para el Regalo</label>
         <input type="text" id="budget" name="budget" value="{{.Event.Budget}}" placeholder="ej. $25 - $30">
       </div>
-      <button type="submit" class="btn btn-secondary">Guardar Configuración</button>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <button type="submit" class="btn btn-secondary">Guardar Configuración</button>
+      </div>
     </form>
+
+    {{if .CanDeleteRaffle}}
+      <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <span style="font-size: 0.88rem; color: var(--text-muted);">
+          Eliminar este sorteo borrará permanentemente sus participantes y enlaces de invitación.
+        </span>
+        <form method="POST" action="/admin/delete-raffle" onsubmit="return confirm('ATENCIÓN: ¿Seguro que deseas eliminar el sorteo \'{{.Event.Title}}\'? Se borrarán todos sus participantes y enlaces de invitación.');" style="margin: 0;">
+          <input type="hidden" name="raffle_id" value="{{.Event.ID}}">
+          <button type="submit" class="btn btn-outline btn-danger btn-sm">🗑️ Eliminar Sorteo</button>
+        </form>
+      </div>
+    {{end}}
   </div>
 {{end}}
 {{end}}
