@@ -23,6 +23,7 @@ RUN mkdir -p /app/data
 
 # Copiar el binario desde la etapa de compilación
 COPY --from=builder /app/intercambio /app/intercambio
+COPY --from=builder /app/secretsanta.json /app/data/secretsanta.json
 
 # Variables de entorno por defecto
 ENV PORT=8080
